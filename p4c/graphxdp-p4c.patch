@@ -1,0 +1,741 @@
+SPDX-License-Identifier: Apache-2.0
+
+GraphXDP targets for the eBPF back end of p4c. Applies to p4lang/p4c at commit
+338913956e050076e41c334152f6397a2a686bca with: git apply graphxdp-p4c.patch
+
+diff --git a/backends/ebpf/ebpfBackend.cpp b/backends/ebpf/ebpfBackend.cpp
+--- a/backends/ebpf/ebpfBackend.cpp
++++ b/backends/ebpf/ebpfBackend.cpp
+@@ -68,9 +68,13 @@
+         target = new BccTarget();
+     } else if (options.target == "test") {
+         target = new TestTarget();
++    } else if (options.target == "graphxdp") {
++        target = new GraphXdpTarget(options.emitTraceMessages, true);
++    } else if (options.target == "graphxdp-v2") {
++        target = new GraphXdpTarget(options.emitTraceMessages, false);
+     } else {
+         ::P4::error(ErrorType::ERR_UNKNOWN,
+-                    "Unknown target %s; legal choices are 'bcc', 'kernel', and test",
++                    "Unknown target %s; legal choices are 'bcc', 'kernel', 'test', 'graphxdp' and 'graphxdp-v2'",
+                     options.target);
+         return;
+     }
+diff --git a/backends/ebpf/ebpfProgram.cpp b/backends/ebpf/ebpfProgram.cpp
+--- a/backends/ebpf/ebpfProgram.cpp
++++ b/backends/ebpf/ebpfProgram.cpp
+@@ -4,6 +4,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ebpfProgram.h"
++
++#include <vector>
+ 
+ #include <chrono>
+ #include <ctime>
+@@ -27,7 +29,13 @@
+             return false;
+         }
+         model.arch = ModelArchitecture::XdpSwitch;
+-        progTarget = new XdpTarget(options.emitTraceMessages);
++        if (options.target == "graphxdp" || options.target == "graphxdp-v2") {
++            auto *gx = new GraphXdpTarget(options.emitTraceMessages, options.target == "graphxdp");
++            gx->setXdpArch(true);
++            progTarget = gx;
++        } else {
++            progTarget = new XdpTarget(options.emitTraceMessages);
++        }
+     } else {
+         if (pack->type->name != "ebpfFilter")
+             ::P4::warning(ErrorType::WARN_INVALID,
+@@ -80,12 +88,16 @@
+     builder->newline();
+ 
+     builder->target->emitIncludes(builder);
+-    emitPreamble(builder);
++    builder->target->setXdpArch(model.arch == ModelArchitecture::XdpSwitch);
++    const bool sharedParse = usesSharedParse(builder);
++    const bool gxXdp = isGraphXdpXdpStage(builder);
++    if (!sharedParse) emitPreamble(builder);
+     builder->append("REGISTER_START()\n");
+     control->emitTableInstances(builder);
+     parser->emitValueSetInstances(builder);
+     builder->append("REGISTER_END()\n");
+     builder->newline();
++    if (gxXdp && sharedParse) emitDeparserHelper(builder);
+     builder->emitIndent();
+     // Use different section name for XDP - this is used by the runtime test framework.
+     if (model.arch == ModelArchitecture::XdpSwitch)
+@@ -104,11 +116,73 @@
+     emitLocalVariables(builder);
+     builder->newline();
+ 
+-    parser->emit(builder);
++    cstring userMetaField = nullptr;
++    std::vector<cstring> userMetaMembers;
++    if (builder->target->wantsStageRecirc() && model.arch == ModelArchitecture::EbpfFilter) {
++        if (auto *ht = typeMap->getType(parser->headers)) {
++            if (auto *st = ht->to<IR::Type_Struct>()) {
++                for (auto *f : st->fields) {
++                    if (f->getAnnotation("gxdp_user_meta"_cs) != nullptr) {
++                        userMetaField = f->name.name;
++                        if (auto *ft = typeMap->getTypeType(f->type, true)) {
++                            if (auto *us = ft->to<IR::Type_Struct>())
++                                for (auto *uf : us->fields) userMetaMembers.push_back(uf->name.name);
++                        }
++                        break;
++                    }
++                }
++            }
++        }
++    }
++    if (!userMetaField.isNullOrEmpty()) {
++        for (auto m : userMetaMembers) {
++            builder->emitIndent();
++            builder->appendFormat("%s.%s.%s = %s->meta->u.%s;", parser->headers->name.name.c_str(),
++                                  userMetaField.c_str(), m.c_str(),
++                                  model.CPacketName.toString().c_str(), m.c_str());
++            builder->newline();
++        }
++        builder->newline();
++    }
++
++    if (sharedParse) {
++        emitTakeParsed(builder);
++    } else {
++        parser->emit(builder);
++    }
+     emitPipeline(builder);
+ 
++    if (builder->target->wantsStageRecirc() && model.arch == ModelArchitecture::EbpfFilter) {
++        cstring recircField = nullptr;
++        if (auto *ht = typeMap->getType(parser->headers)) {
++            if (auto *st = ht->to<IR::Type_Struct>()) {
++                for (auto *f : st->fields) {
++                    if (f->getAnnotation("graphxdp_recirculate"_cs) != nullptr) {
++                        recircField = f->name.name;
++                        break;
++                    }
++                }
++            }
++        }
++        if (!recircField.isNullOrEmpty()) {
++            builder->emitIndent();
++            builder->appendFormat("%s->recirculate = %s.%s;", model.CPacketName.toString().c_str(),
++                                  parser->headers->name.name.c_str(), recircField.c_str());
++            builder->newline();
++        }
++    }
++
+     builder->emitIndent();
+     builder->appendFormat("%s:\n", endLabel.c_str());
++    if (!userMetaField.isNullOrEmpty()) {
++        for (auto m : userMetaMembers) {
++            builder->emitIndent();
++            builder->appendFormat("%s->meta->u.%s = %s.%s.%s;", model.CPacketName.toString().c_str(),
++                                  m.c_str(), parser->headers->name.name.c_str(),
++                                  userMetaField.c_str(), m.c_str());
++            builder->newline();
++        }
++    }
+     builder->emitIndent();
+     if (model.arch == ModelArchitecture::EbpfFilter) {
+         builder->appendFormat("if (%s)\n", control->accept->name.name.c_str());
+@@ -123,6 +197,12 @@
+         builder->appendFormat("return %s;\n", builder->target->dropReturnCode().c_str());
+         builder->decreaseIndent();
+     } else if (model.arch == ModelArchitecture::XdpSwitch) {
++        if (gxXdp) {
++            builder->appendFormat("%s->out_port = omd.output_port;",
++                                  model.CPacketName.toString().c_str());
++            builder->newline();
++            builder->emitIndent();
++        }
+         builder->append("return omd.output_action;");
+         builder->newline();
+     } else {
+@@ -147,15 +227,19 @@
+ }
+ 
+ void EBPFProgram::emitH(CodeBuilder *builder, const std::filesystem::path &) {
++    builder->target->setXdpArch(model.arch == ModelArchitecture::XdpSwitch);
+     emitGeneratedComment(builder);
+     builder->appendLine("#ifndef _P4_GEN_HEADER_");
+     builder->appendLine("#define _P4_GEN_HEADER_");
+     builder->target->emitIncludes(builder);
++    builder->appendLine("#ifndef MAP_PATH");
+     builder->appendFormat("#define MAP_PATH \"%s\"", builder->target->sysMapPath().c_str());
+     builder->newline();
++    builder->appendLine("#endif");
+     emitTypes(builder);
+     control->emitTableTypes(builder);
+     parser->emitTypes(builder);
++    if (usesSharedParse(builder)) emitSharedParser(builder);
+     builder->appendLine("#if CONTROL_PLANE");
+     builder->appendLine("static void init_tables() ");
+     builder->blockStart();
+@@ -166,6 +250,301 @@
+     builder->blockEnd(true);
+     builder->appendLine("#endif");
+     builder->appendLine("#endif");
++}
++
++namespace {
++unsigned gxdpHash(const std::string &text) {
++    unsigned h = 0x811c9dc5U;
++    bool inSpace = true;
++    for (char ch : text) {
++        bool sp = ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r';
++        if (sp) {
++            if (inSpace) continue;
++            inSpace = true;
++            ch = ' ';
++        } else {
++            inSpace = false;
++        }
++        h ^= static_cast<unsigned char>(ch);
++        h *= 0x01000193U;
++    }
++    return h ? h : 1;
++}
++}
++
++bool EBPFProgram::isGraphXdpXdpStage(CodeBuilder *builder) const {
++    return builder->target->wantsStageRecirc() && model.arch == ModelArchitecture::XdpSwitch;
++}
++
++void EBPFProgram::analyzeSharedParse(CodeBuilder *builder) {
++    if (gxdpMode != GxdpParse::Unknown) return;
++    gxdpMode = GxdpParse::None;
++    if (!builder->target->wantsSharedParse()) return;
++    if (model.arch != ModelArchitecture::EbpfFilter && model.arch != ModelArchitecture::XdpSwitch)
++        return;
++    if (!parser->valueSets.empty()) return;
++    cstring hv = parser->headers->name.name;
++    bool hasExtra = false, clash = false;
++    gxdpFlat = true;
++    auto *ht = typeMap->getType(parser->headers);
++    auto *st = ht ? ht->to<IR::Type_Struct>() : nullptr;
++    if (st == nullptr) {
++        gxdpFlat = false;
++    } else {
++        for (auto *f : st->fields) {
++            if (f->name.name == hv) clash = true;
++            if (f->getAnnotation("gxdp_user_meta"_cs) != nullptr ||
++                f->getAnnotation("graphxdp_recirculate"_cs) != nullptr) {
++                hasExtra = true;
++                continue;
++            }
++            auto *ft = typeMap->getTypeType(f->type, true);
++            auto *hd = ft ? ft->to<IR::Type_Header>() : nullptr;
++            if (hd == nullptr) {
++                gxdpFlat = false;
++                continue;
++            }
++            gxdpHdrFields.emplace_back(f->name.name, ft);
++            for (auto *hf : hd->fields)
++                if (hf->name.name == hv) clash = true;
++        }
++    }
++    for (auto *ps : parser->parserBlock->container->states)
++        if (ps->name.name == hv) clash = true;
++    if (hasExtra) {
++        if (!gxdpFlat) return;
++        gxdpMode = GxdpParse::Split;
++    } else {
++        gxdpMode = GxdpParse::Whole;
++    }
++    gxdpDirect = gxdpFlat && !clash && parser->parserBlock->container->parserLocals.empty();
++}
++
++bool EBPFProgram::usesSharedParse(CodeBuilder *builder) {
++    analyzeSharedParse(builder);
++    return gxdpMode != GxdpParse::None;
++}
++
++void EBPFProgram::emitSharedParser(CodeBuilder *builder) {
++    cstring hv = parser->headers->name.name;
++    cstring pkt = model.CPacketName.toString();
++
++    builder->target->setParseHelper(true);
++    CodeBuilder scratch(builder->target);
++    if (gxdpFlat) {
++        for (auto &f : gxdpHdrFields) {
++            auto *et = EBPFTypeFactory::instance->create(f.second);
++            et->declare(&scratch, f.first, false);
++            scratch.append(";\n");
++            et->emit(&scratch);
++        }
++    } else {
++        emitTypes(&scratch);
++    }
++    parser->emit(&scratch);
++    unsigned id = gxdpHash(scratch.toString());
++
++    builder->appendLine("#ifdef P4C_XDP_SHIM_H");
++    emitPreamble(builder);
++    builder->newline();
++    builder->appendLine(
++        "/* ---- the parsed representation and the parser that produces it ---- */");
++    if (gxdpMode == GxdpParse::Split) {
++        builder->appendLine("struct gxdp_parsed {");
++        for (auto &f : gxdpHdrFields) {
++            auto *et = EBPFTypeFactory::instance->create(f.second);
++            builder->append("    ");
++            et->declare(builder, f.first, false);
++            builder->append(";\n");
++        }
++        builder->appendLine("};");
++        builder->appendLine("#define GXDP_HDR_T struct gxdp_parsed");
++    } else {
++        CodeBuilder tname(builder->target);
++        parser->headerType->declare(&tname, cstring::empty, false);
++        std::string hdrType = tname.toString();
++        while (!hdrType.empty() && hdrType.back() == ' ') hdrType.pop_back();
++        builder->appendFormat("#define GXDP_HDR_T %s", hdrType.c_str());
++        builder->newline();
++    }
++    builder->appendFormat("#define GXDP_HDR_ID 0x%08xU", id);
++    builder->newline();
++    builder->appendLine("_Static_assert(sizeof(GXDP_HDR_T) <= GXDP_HDR_MAX, "
++                        "\"headers struct exceeds GXDP_HDR_MAX\");");
++    builder->newline();
++    builder->appendLine("/* p4c's generated parser as a callable helper: 1 = accept, 0 = reject. "
++                        "On accept\n * *gx_len is the number of packet bytes it consumed. */");
++    builder->appendFormat("static __always_inline int gxdp_parse(SK_BUFF *%s, GXDP_HDR_T *gx_out, "
++                          "u32 *gx_len)",
++                          pkt.c_str());
++    builder->newline();
++    builder->blockStart();
++    if (gxdpDirect) {
++        builder->appendFormat("#define %s (*gx_out)", hv.c_str());
++        builder->newline();
++        for (auto &f : gxdpHdrFields) {
++            builder->emitIndent();
++            builder->appendFormat("%s.%s.ebpf_valid = 0;", hv.c_str(), f.first.c_str());
++            builder->newline();
++        }
++    } else {
++        emitHeaderInstances(builder);
++        builder->append(" = ");
++        parser->headerType->emitInitializer(builder);
++        builder->endOfStatement(true);
++    }
++    emitLocalVariables(builder);
++    builder->newline();
++    parser->emit(builder);
++    builder->emitIndent();
++    builder->appendFormat("%s:", IR::ParserState::accept.c_str());
++    builder->newline();
++    if (!gxdpDirect) {
++        if (gxdpMode == GxdpParse::Split) {
++            for (auto &f : gxdpHdrFields) {
++                builder->emitIndent();
++                builder->appendFormat("gx_out->%s = %s.%s;", f.first.c_str(), hv.c_str(),
++                                      f.first.c_str());
++                builder->newline();
++            }
++        } else {
++            builder->emitIndent();
++            builder->appendFormat("*gx_out = %s;", hv.c_str());
++            builder->newline();
++        }
++    }
++    builder->emitIndent();
++    builder->appendFormat("*gx_len = (u32)(%s - (u8 *)%s);", headerStartVar.c_str(),
++                          packetStartVar.c_str());
++    builder->newline();
++    builder->emitIndent();
++    builder->appendLine("return 1;");
++    if (gxdpDirect) {
++        builder->appendFormat("#undef %s", hv.c_str());
++        builder->newline();
++    }
++    builder->blockEnd(true);
++    builder->appendLine("#endif /* P4C_XDP_SHIM_H */");
++    builder->target->setParseHelper(false);
++}
++
++void EBPFProgram::emitTakeParsed(CodeBuilder *builder) {
++    cstring hv = parser->headers->name.name;
++    cstring pkt = model.CPacketName.toString();
++    cstring abortCode = builder->target->abortReturnCode();
++    builder->emitIndent();
++    builder->appendLine("u32 gx_parsed_len = 0;");
++    builder->emitIndent();
++    builder->blockStart();
++    if (gxdpMode == GxdpParse::Split) {
++        builder->emitIndent();
++        builder->appendLine("GXDP_HDR_T gx_own;");
++        builder->emitIndent();
++        builder->appendLine("const GXDP_HDR_T *gx_p = &gx_own;");
++        builder->emitIndent();
++        builder->appendLine("__builtin_memset(&gx_own, 0, sizeof(gx_own));");
++    }
++    builder->emitIndent();
++    builder->appendFormat("if (GXDP_SHARED_PARSE(%s, GXDP_HDR_ID)) ", pkt.c_str());
++    builder->blockStart();
++    builder->emitIndent();
++    if (gxdpMode == GxdpParse::Split)
++        builder->appendFormat("gx_p = (const GXDP_HDR_T *)%s->meta->hdr;", pkt.c_str());
++    else
++        builder->appendFormat("%s = *(GXDP_HDR_T *)%s->meta->hdr;", hv.c_str(), pkt.c_str());
++    builder->newline();
++    builder->emitIndent();
++    builder->appendFormat("gx_parsed_len = %s->meta->parse_len;", pkt.c_str());
++    builder->newline();
++    builder->blockEnd(false);
++    builder->appendFormat(" else if (!gxdp_parse(%s, %s, &gx_parsed_len)) ", pkt.c_str(),
++                          gxdpMode == GxdpParse::Split ? "&gx_own"
++                                                       : (cstring("&") + hv).c_str());
++    builder->blockStart();
++    builder->emitIndent();
++    builder->appendFormat("return %s;", abortCode.c_str());
++    builder->newline();
++    builder->blockEnd(true);
++    if (gxdpMode == GxdpParse::Split) {
++        for (auto &f : gxdpHdrFields) {
++            builder->emitIndent();
++            builder->appendFormat("%s.%s = gx_p->%s;", hv.c_str(), f.first.c_str(),
++                                  f.first.c_str());
++            builder->newline();
++        }
++    }
++    builder->blockEnd(true);
++    builder->emitIndent();
++    builder->appendFormat("goto %s;", IR::ParserState::accept.c_str());
++    builder->newline();
++}
++
++void EBPFProgram::emitPublishParsed(CodeBuilder *builder, cstring lenExpr) {
++    cstring hv = parser->headers->name.name;
++    cstring pkt = model.CPacketName.toString();
++    if (gxdpMode == GxdpParse::None) {
++        builder->emitIndent();
++        builder->appendFormat("GXDP_PARSE_STALE(%s);", pkt.c_str());
++        builder->newline();
++        return;
++    }
++    builder->emitIndent();
++    builder->appendFormat("if (GXDP_SHARED_PARSE(%s, GXDP_HDR_ID)) ", pkt.c_str());
++    builder->blockStart();
++    if (gxdpMode == GxdpParse::Split) {
++        for (auto &f : gxdpHdrFields) {
++            builder->emitIndent();
++            builder->appendFormat("((GXDP_HDR_T *)%s->meta->hdr)->%s = %s.%s;", pkt.c_str(),
++                                  f.first.c_str(), hv.c_str(), f.first.c_str());
++            builder->newline();
++        }
++    } else {
++        builder->emitIndent();
++        builder->appendFormat("*(GXDP_HDR_T *)%s->meta->hdr = %s;", pkt.c_str(), hv.c_str());
++        builder->newline();
++    }
++    builder->emitIndent();
++    builder->appendFormat("%s->meta->parse_len = %s;", pkt.c_str(), lenExpr.c_str());
++    builder->newline();
++    builder->blockEnd(false);
++    builder->append(" else ");
++    builder->blockStart();
++    builder->emitIndent();
++    builder->appendFormat("GXDP_PARSE_STALE(%s);", pkt.c_str());
++    builder->newline();
++    builder->blockEnd(true);
++}
++
++void EBPFProgram::emitDeparserHelper(CodeBuilder *builder) {
++    cstring hv = parser->headers->name.name;
++    cstring pkt = model.CPacketName.toString();
++    builder->target->setParseHelper(true);
++    builder->appendLine("/* p4c's generated deparser as a callable helper. */");
++    builder->append("static __always_inline int gxdp_deparse(SK_BUFF *");
++    builder->append(pkt);
++    builder->append(", const ");
++    parser->headerType->declare(builder, "*gx_h"_cs, false);
++    builder->append(", u32 gx_parsed_len)");
++    builder->newline();
++    builder->blockStart();
++    emitHeaderInstances(builder);
++    builder->append(" = *gx_h");
++    builder->endOfStatement(true);
++    emitLocalVariables(builder);
++    builder->emitIndent();
++    builder->appendFormat("%s = (u8 *)%s + (gx_parsed_len & 0x3ff);", headerStartVar.c_str(),
++                          packetStartVar.c_str());
++    builder->newline();
++    builder->emitIndent();
++    builder->blockStart();
++    deparser->emit(builder);
++    builder->emitIndent();
++    builder->appendFormat("return 1 + BYTES(%s);", deparser->outerHdrLengthVar.c_str());
++    builder->newline();
++    builder->blockEnd(true);
++    builder->blockEnd(true);
++    builder->newline();
++    builder->target->setParseHelper(false);
+ }
+ 
+ void EBPFProgram::emitTypes(CodeBuilder *builder) {
+@@ -319,7 +698,25 @@
+     control->emit(builder);
+     builder->blockEnd(true);
+ 
+-    if (model.arch == ModelArchitecture::XdpSwitch) {
++    if (model.arch == ModelArchitecture::XdpSwitch && isGraphXdpXdpStage(builder) &&
++        usesSharedParse(builder)) {
++        BUG_CHECK(deparser != nullptr, "XDP program can't be missing deparser");
++        cstring pkt = model.CPacketName.toString();
++        builder->emitIndent();
++        builder->append("/* deparser: a callable helper */");
++        builder->newline();
++        builder->emitIndent();
++        builder->blockStart();
++        builder->emitIndent();
++        builder->appendFormat("int gx_dl = gxdp_deparse(%s, &%s, gx_parsed_len);", pkt.c_str(),
++                              parser->headers->name.name.c_str());
++        builder->newline();
++        builder->emitIndent();
++        builder->appendFormat("if (!gx_dl) return %s;", builder->target->abortReturnCode().c_str());
++        builder->newline();
++        emitPublishParsed(builder, "gx_dl - 1"_cs);
++        builder->blockEnd(true);
++    } else if (model.arch == ModelArchitecture::XdpSwitch) {
+         BUG_CHECK(deparser != nullptr, "XDP program can't be missing deparser");
+         builder->emitIndent();
+         builder->append("/* deparser */");
+@@ -327,6 +724,7 @@
+         builder->emitIndent();
+         builder->blockStart();
+         deparser->emit(builder);
++        if (isGraphXdpXdpStage(builder)) emitPublishParsed(builder, "0"_cs);
+         builder->blockEnd(true);
+     } else {
+         builder->target->emitTraceMessage(builder, "Control: packet processing finished, pass=%d",
+diff --git a/backends/ebpf/ebpfProgram.h b/backends/ebpf/ebpfProgram.h
+--- a/backends/ebpf/ebpfProgram.h
++++ b/backends/ebpf/ebpfProgram.h
+@@ -7,6 +7,9 @@
+ 
+ #ifndef BACKENDS_EBPF_EBPFPROGRAM_H_
+ #define BACKENDS_EBPF_EBPFPROGRAM_H_
++
++#include <utility>
++#include <vector>
+ 
+ #include "codeGen.h"
+ #include "ebpfModel.h"
+@@ -85,6 +88,18 @@
+     virtual void emitHeaderInstances(CodeBuilder *builder);
+     virtual void emitLocalVariables(CodeBuilder *builder);
+     virtual void emitPipeline(CodeBuilder *builder);
++    virtual void emitSharedParser(CodeBuilder *builder);
++    bool usesSharedParse(CodeBuilder *builder);
++    enum class GxdpParse { Unknown, None, Whole, Split };
++    GxdpParse gxdpMode = GxdpParse::Unknown;
++    bool gxdpFlat = false;
++    bool gxdpDirect = false;
++    std::vector<std::pair<cstring, const IR::Type *>> gxdpHdrFields;
++    void analyzeSharedParse(CodeBuilder *builder);
++    bool isGraphXdpXdpStage(CodeBuilder *builder) const;
++    virtual void emitDeparserHelper(CodeBuilder *builder);
++    void emitTakeParsed(CodeBuilder *builder);
++    void emitPublishParsed(CodeBuilder *builder, cstring lenExpr);
+ 
+     /// Checks whether a method name is considered to be part of the standard library, e.g., defined
+     /// in core.p4 or ebpf_model.p4.
+diff --git a/backends/ebpf/ebpfTable.cpp b/backends/ebpf/ebpfTable.cpp
+--- a/backends/ebpf/ebpfTable.cpp
++++ b/backends/ebpf/ebpfTable.cpp
+@@ -919,10 +919,20 @@
+     }
+ 
+     isHash = sprs->to<IR::BoolLiteral>()->value;
++
++    if (block->node != nullptr) {
++        if (auto anno = block->node->to<IR::IAnnotated>()) {
++            if (anno->getAnnotation("per_cpu"_cs) != nullptr) perCpu = true;
++        }
++    }
+ }
+ 
+ void EBPFCounterTable::emitInstance(CodeBuilder *builder) {
+-    TableKind kind = isHash ? TableHash : TableArray;
++    TableKind kind;
++    if (perCpu)
++        kind = isHash ? TablePerCPUHash : TablePerCPUArray;
++    else
++        kind = isHash ? TableHash : TableArray;
+     builder->target->emitTableDecl(builder, dataMapName, kind, keyTypeName, valueTypeName, size);
+ }
+ 
+diff --git a/backends/ebpf/ebpfTable.h b/backends/ebpf/ebpfTable.h
+--- a/backends/ebpf/ebpfTable.h
++++ b/backends/ebpf/ebpfTable.h
+@@ -142,6 +142,7 @@
+  protected:
+     size_t size;
+     bool isHash;
++    bool perCpu = false;
+ 
+  public:
+     EBPFCounterTable(const EBPFProgram *program, const IR::ExternBlock *block, cstring name,
+diff --git a/backends/ebpf/target.h b/backends/ebpf/target.h
+--- a/backends/ebpf/target.h
++++ b/backends/ebpf/target.h
+@@ -26,6 +26,7 @@
+     TableHash,
+     TableArray,
+     TablePerCPUArray,
++    TablePerCPUHash,
+     TableProgArray,
+     TableLPMTrie,  // Longest prefix match trie.
+     TableHashLRU,
+@@ -95,6 +96,10 @@
+     virtual cstring forwardReturnCode() const = 0;
+     virtual cstring dropReturnCode() const = 0;
+     virtual cstring abortReturnCode() const = 0;
++    virtual bool wantsStageRecirc() const { return false; }
++    virtual bool wantsSharedParse() const { return false; }
++    virtual void setParseHelper(bool  ) const {}
++    virtual void setXdpArch(bool  ) const {}
+     // Path on /sys filesystem where maps are stored
+     virtual cstring sysMapPath() const = 0;
+     virtual cstring packetDescriptorType() const = 0;
+@@ -129,6 +134,8 @@
+             return "BPF_MAP_TYPE_ARRAY"_cs;
+         } else if (kind == TablePerCPUArray) {
+             return "BPF_MAP_TYPE_PERCPU_ARRAY"_cs;
++        } else if (kind == TablePerCPUHash) {
++            return "BPF_MAP_TYPE_PERCPU_HASH"_cs;
+         } else if (kind == TableLPMTrie) {
+             return "BPF_MAP_TYPE_LPM_TRIE"_cs;
+         } else if (kind == TableHashLRU) {
+@@ -259,6 +266,128 @@
+     }
+ };
+ 
++class GraphXdpTarget : public KernelSamplesTarget {
++    mutable cstring entryName = "ebpf_filter"_cs;
++    cstring stageSection;
++    cstring stageFunc;
++    bool abiV1;
++    mutable bool parseHelper = false;
++    mutable bool xdpArch = false;
++
++ public:
++    explicit GraphXdpTarget(bool emitTrace, bool abiV1 = false,
++                            cstring stageSection = "freplace/synth"_cs,
++                            cstring stageFunc = "synth"_cs)
++        : KernelSamplesTarget(emitTrace, "GraphXDP"_cs),
++          stageSection(stageSection),
++          stageFunc(stageFunc),
++          abiV1(abiV1) {}
++
++    bool wantsSharedParse() const override { return true; }
++    void setParseHelper(bool on) const override { parseHelper = on; }
++    void setXdpArch(bool on) const override { xdpArch = on; }
++    cstring forwardReturnCode() const override {
++        return xdpArch ? "XDP_PASS"_cs : KernelSamplesTarget::forwardReturnCode();
++    }
++    cstring dropReturnCode() const override {
++        return xdpArch ? "XDP_DROP"_cs : KernelSamplesTarget::dropReturnCode();
++    }
++    cstring abortReturnCode() const override {
++        if (parseHelper) return "0"_cs;
++        return xdpArch ? "XDP_ABORTED"_cs : KernelSamplesTarget::abortReturnCode();
++    }
++    void emitResizeBuffer(Util::SourceCodeBuilder *builder, cstring buffer,
++                          cstring offsetVar) const override {
++        builder->appendFormat("gxdp_adjust_head(%v, -%v)", buffer, offsetVar);
++    }
++
++    void emitIncludes(Util::SourceCodeBuilder *builder) const override {
++        builder->append("#include \"p4c_xdp_shim.h\"\n");
++        builder->newline();
++    }
++
++    cstring sysMapPath() const override { return "/sys/fs/bpf/xdp_pipeline"_cs; }
++
++    bool wantsStageRecirc() const override { return true; }
++
++    void emitCodeSection(Util::SourceCodeBuilder *builder, cstring  ) const override {
++        builder->append("static __always_inline\n");
++    }
++
++    void emitMain(Util::SourceCodeBuilder *builder, cstring functionName,
++                  cstring argName) const override {
++        entryName = functionName;
++        builder->appendFormat("int %v(SK_BUFF *%v)", functionName, argName);
++    }
++
++    void emitLicense(Util::SourceCodeBuilder *builder, cstring license) const override {
++        builder->newline();
++        if (abiV1)
++            builder->append("/* ==== GraphXDP freplace wrapper (auto-generated glue) ==== */\n");
++        else
++            builder->append("/* ==== GraphXDP freplace wrapper (auto-generated glue, two-set metadata ABI) ==== */\n");
++        builder->appendFormat("SEC(\"%v\")\n", stageSection);
++        builder->appendFormat("int %v(struct xdp_md *ctx, struct pkt_metadata *meta) {\n",
++                              stageFunc);
++        builder->append("    if (!meta)\n");
++        builder->append("        return XDP_PASS;\n");
++        builder->append("    struct p4c_ctx c = { .data = (void *)(long)ctx->data,\n");
++        builder->append("                         .data_end = (void *)(long)ctx->data_end,\n");
++        builder->append(
++            "                         .len = (u32)((long)ctx->data_end - (long)ctx->data),\n");
++        builder->append("                         .recirculate = 0,\n");
++        builder->append("                         .meta = meta,\n");
++        builder->append("                         .xdp = ctx,\n");
++        builder->append("                         .ingress_ifindex = ctx->ingress_ifindex };\n");
++        builder->appendFormat("    int verdict = %v(&c);\n", entryName);
++        if (xdpArch) {
++            if (abiV1) {
++                builder->append("    switch (verdict) {\n");
++                builder->append("    case XDP_PASS: meta->routing_decision = STAGE_CALL_NEXT; break;\n");
++                builder->append("    case XDP_TX: meta->egress_action = EGRESS_TX;\n");
++                builder->append("        meta->routing_decision = STAGE_PASS; break;\n");
++                builder->append("    case XDP_REDIRECT: meta->egress_action = EGRESS_REDIRECT;\n");
++                builder->append("        meta->egress_port = c.out_port;\n");
++                builder->append("        meta->routing_decision = STAGE_PASS; break;\n");
++                builder->append("    default: meta->routing_decision = STAGE_DROP; break;\n");
++                builder->append("    }\n");
++            } else {
++                builder->append("    meta->std.verdict = GXDP_KEEP;\n");
++                builder->append("    switch (verdict) {\n");
++                builder->append("    case XDP_PASS: break;\n");
++                builder->append("    case XDP_TX: meta->std.egress_action = EGRESS_TX; break;\n");
++                builder->append("    case XDP_REDIRECT: meta->std.egress_action = EGRESS_REDIRECT;\n");
++                builder->append("        meta->std.egress_port = c.out_port; break;\n");
++                builder->append("    default: meta->std.verdict = GXDP_DROP; break;\n");
++                builder->append("    }\n");
++            }
++            builder->append("    return XDP_PASS;\n");
++            builder->append("}\n");
++            builder->emitIndent();
++            builder->appendFormat("char _license[] SEC(\"license\") = \"%v\";", license);
++            builder->newline();
++            return;
++        }
++        if (abiV1) {
++            builder->append("    if (c.recirculate)\n");
++            builder->append("        meta->routing_decision = STAGE_RETURN;\n");
++            builder->append("    else\n");
++            builder->append("        meta->routing_decision = (verdict == TC_ACT_OK) ? "
++                            "STAGE_CALL_NEXT : STAGE_DROP;\n");
++        } else {
++            builder->append(
++                "    meta->std.recirc_req = c.recirculate;   /* a fact, not a route */\n");
++            builder->append(
++                "    meta->std.verdict = (verdict == TC_ACT_OK) ? GXDP_KEEP : GXDP_DROP;\n");
++        }
++        builder->append("    return XDP_PASS;\n");
++        builder->append("}\n");
++        builder->emitIndent();
++        builder->appendFormat(R"(char _license[] SEC("license") = "%v";)", license);
++        builder->newline();
++    }
++};
++
+ /// Represents a target compiled by bcc that uses the TC.
+ class BccTarget : public Target {
+  public:
